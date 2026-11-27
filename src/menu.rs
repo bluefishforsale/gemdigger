@@ -202,6 +202,32 @@ pub fn update_answer() -> Option<bool> {
     None
 }
 
+fn cancel_button() -> Rect {
+    let (w, h) = (240.0, 54.0);
+    Rect::new(
+        screen_width() / 2.0 - w / 2.0,
+        screen_height() / 2.0 + 10.0,
+        w,
+        h,
+    )
+}
+
+/// Whether she called off the download this frame: Esc or a click on Cancel.
+pub fn update_cancelled() -> bool {
+    let clicked = is_mouse_button_pressed(MouseButton::Left)
+        && cancel_button().contains(Vec2::from(mouse_position()));
+    is_key_pressed(KeyCode::Escape) || clicked
+}
+
+fn draw_button(r: Rect, label: &str, bg: Color, lit: bool) {
+    draw_rectangle(r.x, r.y, r.w, r.h, bg);
+    if lit {
+        draw_rectangle_lines(r.x, r.y, r.w, r.h, 3.0, Color::new(1.0, 0.82, 0.3, 1.0));
+    }
+    let lw = measure_text(label, None, 28, 1.0).width;
+    draw_text(label, r.x + r.w / 2.0 - lw / 2.0, r.y + 36.0, 28.0, WHITE);
+}
+
 /// The panel over a paused game: the offer, or the download in progress.
 pub fn draw_update(offered: Option<&str>, installing: Option<&str>) {
     if offered.is_none() && installing.is_none() {
@@ -230,18 +256,26 @@ pub fn draw_update(offered: Option<&str>, installing: Option<&str>) {
         let w = measure_text(s, None, size, 1.0).width;
         draw_text(s, sw / 2.0 - w / 2.0, y, f32::from(size), color);
     };
+    let mouse = Vec2::from(mouse_position());
     if let Some(version) = installing {
         centered(
             &format!("Getting GemDigger {version}..."),
-            sh / 2.0 - 20.0,
+            sh / 2.0 - 80.0,
             44,
             WHITE,
         );
         centered(
             "The game restarts when it's ready.",
-            sh / 2.0 + 30.0,
+            sh / 2.0 - 30.0,
             26,
             Color::new(0.75, 0.75, 0.8, 1.0),
+        );
+        let r = cancel_button();
+        draw_button(
+            r,
+            "Cancel (Esc)",
+            Color::new(0.1, 0.09, 0.14, 0.9),
+            r.contains(mouse),
         );
         return;
     }
@@ -260,7 +294,6 @@ pub fn draw_update(offered: Option<&str>, installing: Option<&str>) {
         26,
         Color::new(0.75, 0.75, 0.8, 1.0),
     );
-    let mouse = Vec2::from(mouse_position());
     for (yes, label) in [(true, "Update (Enter)"), (false, "Later (Esc)")] {
         let r = update_button(yes);
         let bg = if yes {
@@ -268,12 +301,7 @@ pub fn draw_update(offered: Option<&str>, installing: Option<&str>) {
         } else {
             Color::new(0.1, 0.09, 0.14, 0.9)
         };
-        draw_rectangle(r.x, r.y, r.w, r.h, bg);
-        if yes || r.contains(mouse) {
-            draw_rectangle_lines(r.x, r.y, r.w, r.h, 3.0, Color::new(1.0, 0.82, 0.3, 1.0));
-        }
-        let lw = measure_text(label, None, 28, 1.0).width;
-        draw_text(label, r.x + r.w / 2.0 - lw / 2.0, r.y + 36.0, 28.0, WHITE);
+        draw_button(r, label, bg, yes || r.contains(mouse));
     }
 }
 

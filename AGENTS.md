@@ -45,7 +45,7 @@ Bump `version` in `Cargo.toml` and merge, then push a `v*` tag. `release.yml` bu
 
 ## Self-update
 
-At startup an installed copy asks `api.github.com` for the latest release and offers to update when it is newer than `Cargo.toml`'s version (`src/update.rs`). Only the Windows exe and a binary inside a macOS `.app` are offered one; a `cargo run` build never checks. `gemdigger --update` does the same check and install with no window.
+At startup an installed copy asks `api.github.com` for the latest release and offers to update when it is newer than `Cargo.toml`'s version (`src/update.rs`). Only the Windows exe and a binary inside a macOS `.app` are offered one; a build run from cargo's `target` folder (`cargo run`, or `target/<profile>/gemdigger` by hand) never checks. `gemdigger --update` does the same check and install with no window.
 
 The updater depends on the release, so these must not change without changing `src/update.rs` in a release that ships first:
 

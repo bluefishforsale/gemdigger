@@ -2,12 +2,16 @@
 //! swaps the installed game for it, so nobody has to come back to the
 //! download page for every fix.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use sha2::{Digest, Sha256};
@@ -25,6 +29,18 @@ const EXE: &str = "gemdigger.exe";
 const DMG: &str = "gemdigger-macos.dmg";
 const APP: &str = "GemDigger.app";
 const MAX_DOWNLOAD: u64 = 200 * 1024 * 1024;
+// NOTE: full paths, never bare names, so nothing earlier on PATH can stand in
+// for the tools that vouch for a download.
+const CODESIGN: &str = "/usr/bin/codesign";
+const SPCTL: &str = "/usr/sbin/spctl";
+const HDIUTIL: &str = "/usr/bin/hdiutil";
+const DITTO: &str = "/usr/bin/ditto";
+const OPEN: &str = "/usr/bin/open";
+/// How long an offer is on screen before an answer counts, so a key or click
+/// meant for the game can't accept it.
+const ANSWER_AFTER: Duration = Duration::from_millis(750);
+/// Held for the two renames of a swap, between which the install path is empty.
+static SWAPPING: Mutex<()> = Mutex::new(());
 
 /// A release number, `x.y.z`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,11 +82,29 @@ impl Install {
     fn find() -> Option<Install> {
         let exe = std::env::current_exe().ok()?;
         if cfg!(windows) {
-            return Some(Install::Exe(exe));
+            return Install::exe(exe);
         }
-        if !cfg!(target_os = "macos") {
-            return None;
+        if cfg!(target_os = "macos") {
+            return Install::bundle(&exe);
         }
+        None
+    }
+
+    /// The Windows exe, unless cargo built it and runs it from its `target` folder.
+    ///
+    /// NOTE: cargo puts a build in `target/<profile>` or `target/<triple>/<profile>`.
+    /// Missing one would let a dev build offer to replace itself with the release.
+    fn exe(exe: PathBuf) -> Option<Install> {
+        let built = exe
+            .ancestors()
+            .skip(2)
+            .take(2)
+            .any(|dir| dir.file_name() == Some(OsStr::new("target")));
+        (!built).then_some(Install::Exe(exe))
+    }
+
+    /// The app bundle a macOS binary sits inside, as `X.app/Contents/MacOS/x`.
+    fn bundle(exe: &Path) -> Option<Install> {
         let bundle = exe.ancestors().nth(3)?;
         (bundle.extension()? == "app").then(|| Install::Bundle(bundle.to_path_buf()))
     }
@@ -110,19 +144,6 @@ fn latest() -> anyhow::Result<Version> {
     Version::parse(tag).ok_or_else(|| anyhow!("release tag \"{tag}\" is not a version"))
 }
 
-fn download(version: Version, file: &str) -> anyhow::Result<Vec<u8>> {
-    let url = format!("https://github.com/{REPO}/releases/download/v{version}/{file}");
-    agent(Duration::from_secs(600))
-        .get(&url)
-        .call()
-        .with_context(|| format!("unable to download {url}"))?
-        .body_mut()
-        .with_config()
-        .limit(MAX_DOWNLOAD)
-        .read_to_vec()
-        .with_context(|| format!("unable to finish downloading {url}"))
-}
-
 /// The checksum a release's `SHA256SUMS` lists for one of its files.
 fn listed_sum<'a>(sums: &'a str, file: &str) -> Option<&'a str> {
     sums.lines().find_map(|line| {
@@ -131,21 +152,74 @@ fn listed_sum<'a>(sums: &'a str, file: &str) -> Option<&'a str> {
     })
 }
 
-/// Downloads a release file and refuses it unless it matches the release's checksum.
-fn fetch(version: Version, file: &str) -> anyhow::Result<Vec<u8>> {
-    let sums =
-        String::from_utf8(download(version, "SHA256SUMS")?).context("SHA256SUMS is not text")?;
+/// Writes everything `from` yields to a new file at `to` and returns its SHA-256.
+/// Stops between chunks once `cancel` is set. A copy that doesn't finish
+/// leaves no file behind.
+fn save(from: &mut impl Read, to: &Path, cancel: &AtomicBool) -> anyhow::Result<String> {
+    let saved = write_out(from, to, cancel);
+    if saved.is_err() {
+        let _ = remove(to);
+    }
+    saved
+}
+
+fn write_out(from: &mut impl Read, to: &Path, cancel: &AtomicBool) -> anyhow::Result<String> {
+    let mut file =
+        File::create(to).with_context(|| format!("unable to create \"{}\"", to.display()))?;
+    let mut sum = Sha256::new();
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
+        let n = match from.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).context("the download stopped"),
+        };
+        let got = chunk.get(..n).unwrap_or_default();
+        sum.update(got);
+        file.write_all(got)
+            .with_context(|| format!("unable to write \"{}\"", to.display()))?;
+    }
+    Ok(sum.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Downloads a release file to `to` and refuses it unless it matches the
+/// release's checksum. A download that fails or is cancelled leaves no file.
+fn fetch(version: Version, file: &str, to: &Path, cancel: &AtomicBool) -> anyhow::Result<()> {
+    let base = format!("https://github.com/{REPO}/releases/download/v{version}");
+    // NOTE: a stalled download is only stopped by this timeout or by `cancel`,
+    // which is checked between chunks; the player's cancel never waits on it.
+    let agent = agent(Duration::from_secs(600));
+    let sums_url = format!("{base}/SHA256SUMS");
+    let sums = agent
+        .get(&sums_url)
+        .call()
+        .with_context(|| format!("unable to download {sums_url}"))?
+        .body_mut()
+        .read_to_string()
+        .with_context(|| format!("unable to finish downloading {sums_url}"))?;
     let expected =
         listed_sum(&sums, file).ok_or_else(|| anyhow!("SHA256SUMS has no entry for {file}"))?;
-    let bytes = download(version, file)?;
-    let actual: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let url = format!("{base}/{file}");
+    let mut response = agent
+        .get(&url)
+        .call()
+        .with_context(|| format!("unable to download {url}"))?;
+    let mut body = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_DOWNLOAD)
+        .reader();
+    let actual = save(&mut body, to, cancel)
+        .with_context(|| format!("unable to finish downloading {url}"))?;
     if actual != expected {
+        let _ = remove(to);
         bail!("checksum mismatch for {file}: expected {expected}, got {actual}");
     }
-    Ok(bytes)
+    Ok(())
 }
 
 /// Where a copy waits beside the real one: `.new-gemdigger.exe` for `gemdigger.exe`.
@@ -218,7 +292,7 @@ fn finish(mut command: Command) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run(program: &str, args: &[&std::ffi::OsStr]) -> anyhow::Result<()> {
+fn run(program: &str, args: &[&OsStr]) -> anyhow::Result<()> {
     let mut command = Command::new(program);
     command.args(args);
     finish(command)
@@ -232,6 +306,12 @@ fn run(program: &str, args: &[&std::ffi::OsStr]) -> anyhow::Result<()> {
 /// running copy keeps the publisher's name out of the source, and means an
 /// unsigned build can't update itself at all.
 fn check_authenticode(staged: &Path, running: &Path) -> anyhow::Result<()> {
+    let root = std::env::var_os("SystemRoot").ok_or_else(|| anyhow!("SystemRoot is not set"))?;
+    finish(authenticode(&root, staged, running))
+}
+
+/// The Windows PowerShell run that compares `staged`'s signer with `running`'s.
+fn authenticode(system_root: &OsStr, staged: &Path, running: &Path) -> Command {
     // The paths travel as environment variables so nothing in them is ever
     // read as PowerShell.
     const SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
@@ -243,8 +323,7 @@ fn check_authenticode(staged: &Path, running: &Path) -> anyhow::Result<()> {
             throw \"the download is signed by $($new.SignerCertificate.Subject)\" }";
     // NOTE: the full path, never a bare name. A bare name is looked up in the
     // game's own folder first, where a planted powershell.exe would vouch for anything.
-    let root = std::env::var_os("SystemRoot").ok_or_else(|| anyhow!("SystemRoot is not set"))?;
-    let powershell = PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let powershell = Path::new(system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let mut command = Command::new(powershell);
     command
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
@@ -254,7 +333,7 @@ fn check_authenticode(staged: &Path, running: &Path) -> anyhow::Result<()> {
         .env_remove("PSModulePath")
         .env("GEMDIGGER_STAGED", staged)
         .env("GEMDIGGER_RUNNING", running);
-    finish(command)
+    command
 }
 
 /// Refuses an app that isn't ours and notarized, whatever its checksum says.
@@ -264,7 +343,7 @@ fn check_authenticode(staged: &Path, running: &Path) -> anyhow::Result<()> {
 fn check_signature(app: &Path) -> anyhow::Result<()> {
     let ours = format!("-R=anchor apple generic and certificate leaf[subject.OU] = \"{TEAM_ID}\"");
     run(
-        "codesign",
+        CODESIGN,
         &[
             "--verify".as_ref(),
             "--deep".as_ref(),
@@ -274,7 +353,7 @@ fn check_signature(app: &Path) -> anyhow::Result<()> {
         ],
     )?;
     run(
-        "spctl",
+        SPCTL,
         &[
             "--assess".as_ref(),
             "--type".as_ref(),
@@ -284,18 +363,17 @@ fn check_signature(app: &Path) -> anyhow::Result<()> {
     )
 }
 
-/// Copies the app out of a release disk image to `staged`.
-fn unpack_dmg(dmg: &[u8], staged: &Path) -> anyhow::Result<()> {
+/// Downloads the release disk image and copies the app out of it to `staged`.
+fn fetch_app(version: Version, staged: &Path, cancel: &AtomicBool) -> anyhow::Result<()> {
     let tmp = std::env::temp_dir().join(format!("gemdigger-update-{}", std::process::id()));
     let mount = tmp.join("mount");
     std::fs::create_dir_all(&mount)
         .with_context(|| format!("unable to create \"{}\"", mount.display()))?;
     let image = tmp.join(DMG);
-    let copied = std::fs::write(&image, dmg)
-        .with_context(|| format!("unable to write \"{}\"", image.display()))
+    let copied = fetch(version, DMG, &image, cancel)
         .and_then(|()| {
             run(
-                "hdiutil",
+                HDIUTIL,
                 &[
                     "attach".as_ref(),
                     "-nobrowse".as_ref(),
@@ -308,8 +386,8 @@ fn unpack_dmg(dmg: &[u8], staged: &Path) -> anyhow::Result<()> {
             )
         })
         .and_then(|()| {
-            let copied = run("ditto", &[mount.join(APP).as_ref(), staged.as_ref()]);
-            let _ = run("hdiutil", &["detach".as_ref(), mount.as_ref()]);
+            let copied = run(DITTO, &[mount.join(APP).as_ref(), staged.as_ref()]);
+            let _ = run(HDIUTIL, &["detach".as_ref(), mount.as_ref()]);
             copied
         });
     let _ = std::fs::remove_dir_all(&tmp);
@@ -317,21 +395,31 @@ fn unpack_dmg(dmg: &[u8], staged: &Path) -> anyhow::Result<()> {
 }
 
 /// Downloads `version`, checks it, and puts it where the running copy is.
-fn install(target: &Install, version: Version) -> anyhow::Result<()> {
+/// Gives up before the swap once `cancel` is set.
+fn install(target: &Install, version: Version, cancel: &AtomicBool) -> anyhow::Result<()> {
+    // NOTE: every install passes here, so an older or equal release can never
+    // replace the running copy, whatever the caller compared.
+    let current = Version::current();
+    if version <= current {
+        bail!("{version} is not newer than {current}");
+    }
     let staged = beside(target.path(), "new");
     remove(&staged).with_context(|| format!("unable to clear \"{}\"", staged.display()))?;
     let ready = match target {
-        Install::Exe(running) => fetch(version, EXE)
-            .and_then(|bytes| {
-                std::fs::write(&staged, bytes)
-                    .with_context(|| format!("unable to write \"{}\"", staged.display()))
-            })
-            .and_then(|()| check_authenticode(&staged, running)),
-        Install::Bundle(_) => fetch(version, DMG)
-            .and_then(|dmg| unpack_dmg(&dmg, &staged))
-            .and_then(|()| check_signature(&staged)),
+        Install::Exe(running) => {
+            fetch(version, EXE, &staged, cancel).and_then(|()| check_authenticode(&staged, running))
+        }
+        Install::Bundle(_) => {
+            fetch_app(version, &staged, cancel).and_then(|()| check_signature(&staged))
+        }
     };
-    let swapped = ready.and_then(|()| swap(target.path(), &staged));
+    let swapped = ready.and_then(|()| {
+        let _swapping = SWAPPING.lock().unwrap_or_else(PoisonError::into_inner);
+        if cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
+        swap(target.path(), &staged)
+    });
     if swapped.is_err() {
         let _ = remove(&staged);
         return swapped;
@@ -345,7 +433,7 @@ fn launch(target: &Install) -> anyhow::Result<()> {
     let mut command = match target {
         Install::Exe(exe) => Command::new(exe),
         Install::Bundle(app) => {
-            let mut open = Command::new("open");
+            let mut open = Command::new(OPEN);
             open.arg("-n").arg(app);
             open
         }
@@ -367,8 +455,17 @@ pub enum Outcome {
 enum State {
     Idle,
     Checking(Receiver<Version>),
-    Offered(Version),
-    Installing(Version, Receiver<bool>),
+    /// Since when the offer has been on screen.
+    Offered(Version, Instant),
+    /// With the flag that tells the download to stop.
+    Installing(Version, Receiver<bool>, Arc<AtomicBool>),
+}
+
+/// Clears what an earlier update left beside the install: the old copy, and a
+/// download that a quit or crash cut short.
+fn tidy(target: &Install) {
+    let _ = remove(&beside(target.path(), "old"));
+    let _ = remove(&beside(target.path(), "new"));
 }
 
 /// The update check and install, run off the main thread so a slow network
@@ -391,7 +488,7 @@ impl Updater {
         };
         // The previous version can still be exiting right after an update;
         // if so this fails and the next launch clears it.
-        let _ = remove(&beside(found.path(), "old"));
+        tidy(found);
         let (tx, rx) = channel();
         std::thread::spawn(move || match latest() {
             Ok(v) if v > Version::current() => {
@@ -412,13 +509,13 @@ impl Updater {
         match &self.state {
             State::Checking(rx) => {
                 match rx.try_recv() {
-                    Ok(v) => self.state = State::Offered(v),
+                    Ok(v) => self.state = State::Offered(v, Instant::now()),
                     Err(TryRecvError::Disconnected) => self.state = State::Idle,
                     Err(TryRecvError::Empty) => {}
                 }
                 None
             }
-            State::Installing(_, rx) => {
+            State::Installing(_, rx, _) => {
                 let done = match rx.try_recv() {
                     Ok(true) => Outcome::Installed,
                     Ok(false) | Err(TryRecvError::Disconnected) => Outcome::Failed,
@@ -427,14 +524,14 @@ impl Updater {
                 self.state = State::Idle;
                 Some(done)
             }
-            State::Idle | State::Offered(_) => None,
+            State::Idle | State::Offered(..) => None,
         }
     }
 
     /// The newer version waiting on the player's answer.
     pub fn offered(&self) -> Option<Version> {
         match self.state {
-            State::Offered(v) => Some(v),
+            State::Offered(v, _) => Some(v),
             _ => None,
         }
     }
@@ -442,31 +539,55 @@ impl Updater {
     /// The version being downloaded right now.
     pub fn installing(&self) -> Option<Version> {
         match self.state {
-            State::Installing(v, _) => Some(v),
+            State::Installing(v, ..) => Some(v),
             _ => None,
         }
     }
 
-    /// The player said yes: download and install in the background.
+    /// Whether the offer has been on screen long enough for an answer to count.
+    fn answerable(&self) -> bool {
+        matches!(self.state, State::Offered(_, since) if since.elapsed() >= ANSWER_AFTER)
+    }
+
+    /// The player said yes: download and install in the background. Ignored
+    /// until the offer has been on screen for a moment.
     pub fn accept(&mut self) {
-        let (State::Offered(version), Some(target)) = (&self.state, self.target.clone()) else {
+        if !self.answerable() {
+            return;
+        }
+        let (State::Offered(version, _), Some(target)) = (&self.state, self.target.clone()) else {
             return;
         };
         let version = *version;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancel);
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let done = install(&target, version);
+            let done = install(&target, version, &stop);
             if let Err(e) = &done {
                 log::line(&format!("update to {version}: {e:#}"));
             }
             let _ = tx.send(done.is_ok());
         });
-        self.state = State::Installing(version, rx);
+        self.state = State::Installing(version, rx, cancel);
     }
 
-    /// The player said not now; the next launch asks again.
+    /// The player said not now; the next launch asks again. Ignored until the
+    /// offer has been on screen for a moment.
     pub fn decline(&mut self) {
-        self.state = State::Idle;
+        if self.answerable() {
+            self.state = State::Idle;
+        }
+    }
+
+    /// The player gave up on the download. The game carries on at once; the
+    /// download stops at its next chunk and removes what it wrote.
+    pub fn cancel(&mut self) {
+        if let State::Installing(version, _, cancel) = &self.state {
+            cancel.store(true, Ordering::Relaxed);
+            log::line(&format!("update to {version}: cancelled"));
+            self.state = State::Idle;
+        }
     }
 
     /// Starts the freshly installed version. The caller quits right after.
@@ -480,16 +601,25 @@ impl Updater {
     }
 }
 
+impl Drop for Updater {
+    // NOTE: between the swap's two renames there is no game at the install
+    // path, so quitting then would leave nothing to launch next time. The game
+    // waits out a swap that's under way before it exits.
+    fn drop(&mut self) {
+        drop(SWAPPING.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+}
+
 /// `--update`: check and install from the command line, with no window.
 pub fn run_cli() -> anyhow::Result<String> {
     let target = Install::find().ok_or_else(|| anyhow!("this copy isn't an installed release"))?;
-    let _ = remove(&beside(target.path(), "old"));
+    tidy(&target);
     let current = Version::current();
     let newest = latest()?;
     if newest <= current {
         return Ok(format!("{current} is up to date"));
     }
-    install(&target, newest)?;
+    install(&target, newest, &AtomicBool::new(false))?;
     Ok(format!("updated {current} to {newest}"))
 }
 
@@ -622,5 +752,272 @@ mod tests {
         assert!(swap(&current, &missing).is_err());
         assert_eq!(std::fs::read_to_string(&current).unwrap(), "old");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A Windows dev build runs from cargo's `target` folder and must never
+    /// offer to replace itself; an exe anywhere else is an install.
+    #[test]
+    fn a_windows_exe_in_cargo_target_is_no_install() {
+        for built in [
+            "C:/src/gemdigger/target/debug/gemdigger.exe",
+            "C:/src/gemdigger/target/release/gemdigger.exe",
+            "C:/src/gemdigger/target/x86_64-pc-windows-msvc/release/gemdigger.exe",
+        ] {
+            assert!(
+                Install::exe(PathBuf::from(built)).is_none(),
+                "{built} was taken for an install"
+            );
+        }
+        for installed in [
+            "C:/Users/kid/Desktop/gemdigger.exe",
+            "C:/Games/GemDigger/gemdigger.exe",
+            "D:/target/gemdigger.exe",
+            "gemdigger.exe",
+        ] {
+            assert!(
+                Install::exe(PathBuf::from(installed)).is_some(),
+                "{installed} was not taken for an install"
+            );
+        }
+    }
+
+    /// A Mac binary is only an install inside `X.app/Contents/MacOS`.
+    #[test]
+    fn a_mac_binary_outside_an_app_is_no_install() {
+        let app = Install::bundle(Path::new(
+            "/Applications/GemDigger.app/Contents/MacOS/gemdigger",
+        ));
+        assert_eq!(
+            app.as_ref().map(Install::path),
+            Some(Path::new("/Applications/GemDigger.app"))
+        );
+        assert!(Install::bundle(Path::new("/src/gemdigger/target/debug/gemdigger")).is_none());
+    }
+
+    /// A reader that yields the same chunk forever and sets `cancel` after the first.
+    struct Endless<'a> {
+        cancel: &'a AtomicBool,
+    }
+
+    impl Read for Endless<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.cancel.store(true, Ordering::Relaxed);
+            buf.fill(b'x');
+            Ok(buf.len())
+        }
+    }
+
+    /// A cancelled download stops at the next chunk and leaves no partial file.
+    #[test]
+    fn a_cancelled_download_stops_and_leaves_nothing() {
+        let dir = scratch("cancel");
+        let to = dir.join("gemdigger.exe");
+        let cancel = AtomicBool::new(false);
+        let saved = save(&mut Endless { cancel: &cancel }, &to, &cancel);
+        assert!(saved.is_err(), "a cancelled download finished");
+        assert!(
+            !to.exists(),
+            "a cancelled download left \"{}\"",
+            to.display()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    struct Broken;
+
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("connection reset"))
+        }
+    }
+
+    /// A download the network drops leaves no partial file either.
+    #[test]
+    fn a_dropped_download_leaves_nothing() {
+        let dir = scratch("dropped");
+        let to = dir.join("gemdigger.exe");
+        assert!(save(&mut Broken, &to, &AtomicBool::new(false)).is_err());
+        assert!(!to.exists(), "a dropped download left \"{}\"", to.display());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A finished download is on disk whole, with the SHA-256 of what was written.
+    #[test]
+    fn a_finished_download_is_saved_with_its_checksum() {
+        let dir = scratch("saved");
+        let to = dir.join("gemdigger.exe");
+        let sum = save(&mut b"abc".as_slice(), &to, &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            sum,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(std::fs::read(&to).unwrap(), b"abc");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An older release, or the same one, must never replace the running copy.
+    #[test]
+    fn an_install_that_is_not_newer_is_refused() {
+        let dir = scratch("rollback");
+        let target = Install::Exe(dir.join("gemdigger.exe"));
+        let current = Version::current();
+        let [x, y, z] = current.0;
+        let older = if z > 0 {
+            Version([x, y, z - 1])
+        } else {
+            Version([0, 0, 0])
+        };
+        for version in [current, older] {
+            let refused = install(&target, version, &AtomicBool::new(false)).unwrap_err();
+            assert!(
+                format!("{refused:#}").contains("not newer"),
+                "{version} refused for the wrong reason: {refused:#}"
+            );
+        }
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "a refused install wrote something"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn offered(target: Option<Install>, version: Version, ago: Duration) -> Updater {
+        let since = Instant::now().checked_sub(ago).unwrap();
+        Updater {
+            target,
+            state: State::Offered(version, since),
+        }
+    }
+
+    /// A key or click meant for the game, on the frame the offer appears,
+    /// must not answer it.
+    #[test]
+    fn an_offer_ignores_answers_until_it_has_been_seen() {
+        let dir = scratch("answer");
+        let target = Some(Install::Exe(dir.join("gemdigger.exe")));
+        let mut fresh = offered(target.clone(), Version([0, 0, 0]), Duration::ZERO);
+        fresh.accept();
+        fresh.decline();
+        assert_eq!(
+            fresh.offered(),
+            Some(Version([0, 0, 0])),
+            "an answer counted at once"
+        );
+
+        let mut seen = offered(target, Version([0, 0, 0]), ANSWER_AFTER);
+        seen.accept();
+        assert_eq!(
+            seen.installing(),
+            Some(Version([0, 0, 0])),
+            "accept didn't count"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let outcome = loop {
+            if let Some(o) = seen.poll() {
+                break o;
+            }
+            assert!(Instant::now() < deadline, "the install never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // 0.0.0 is older than this build, so the install itself refuses it.
+        assert_eq!(outcome, Outcome::Failed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Cancel drops the panel at once, whatever the download is doing.
+    #[test]
+    fn a_cancel_returns_to_the_game_at_once() {
+        let (_tx, rx) = channel();
+        let mut updater = Updater {
+            target: None,
+            state: State::Installing(Version([9, 0, 0]), rx, Arc::new(AtomicBool::new(false))),
+        };
+        let State::Installing(_, _, cancel) = &updater.state else {
+            unreachable!()
+        };
+        let cancel = Arc::clone(cancel);
+        updater.cancel();
+        assert_eq!(updater.installing(), None);
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "the download was never told to stop"
+        );
+    }
+
+    /// Between the swap's two renames there is no game at the install path,
+    /// so quitting then would leave nothing to launch. Quitting waits.
+    #[test]
+    fn quitting_waits_for_a_swap_under_way() {
+        let swapping = SWAPPING.lock().unwrap_or_else(PoisonError::into_inner);
+        let updater = Updater {
+            target: None,
+            state: State::Idle,
+        };
+        let (tx, rx) = channel();
+        let quit = std::thread::spawn(move || {
+            drop(updater);
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the game quit in the middle of a swap"
+        );
+        drop(swapping);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the game never quit after the swap");
+        quit.join().unwrap();
+    }
+
+    /// The paths reach PowerShell only as environment variables, so a quote or
+    /// semicolon in a folder name is never read as script.
+    #[test]
+    fn the_signature_check_passes_paths_outside_the_script() {
+        let staged = Path::new("C:/Users/o'brien; rm/.new-gemdigger.exe");
+        let running = Path::new("C:/Users/o'brien; rm/gemdigger.exe");
+        let command = authenticode(OsStr::new("C:/Windows"), staged, running);
+        let program = command.get_program().to_string_lossy().into_owned();
+        assert!(
+            program.starts_with("C:/Windows")
+                && program.ends_with(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+            "ran {program}"
+        );
+        let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
+        assert!(
+            args.iter().all(|a| !a.contains("o'brien")),
+            "a path went into the arguments: {args:?}"
+        );
+        assert!(
+            args.contains(&"-NoProfile".into()),
+            "profile loaded: {args:?}"
+        );
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new("GEMDIGGER_STAGED"), Some(staged.as_os_str()))));
+        assert!(envs.contains(&(OsStr::new("GEMDIGGER_RUNNING"), Some(running.as_os_str()))));
+        assert!(
+            envs.contains(&(OsStr::new("PSModulePath"), None)),
+            "PowerShell 7's module path is passed on: {envs:?}"
+        );
+    }
+
+    /// Both copies have to be validly signed, by the same subject.
+    #[test]
+    fn the_signature_check_wants_both_valid_and_the_same_signer() {
+        let command = authenticode(OsStr::new("C:/Windows"), Path::new("a"), Path::new("b"));
+        let script = command
+            .get_args()
+            .last()
+            .map(|a| a.to_string_lossy().into_owned())
+            .unwrap();
+        for needed in [
+            "$new.Status -ne 'Valid'",
+            "$old.Status -ne 'Valid'",
+            "$new.SignerCertificate.Subject -ne $old.SignerCertificate.Subject",
+            "$ErrorActionPreference = 'Stop'",
+        ] {
+            assert!(
+                script.contains(needed),
+                "the check lost {needed:?}: {script}"
+            );
+        }
     }
 }

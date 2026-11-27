@@ -341,6 +341,8 @@ async fn run(save_path: Option<PathBuf>, settings_path: Option<PathBuf>, mut set
                     Some(false) => updater.decline(),
                     None => {}
                 }
+            } else if menu::update_cancelled() {
+                updater.cancel();
             }
             None
         } else {
